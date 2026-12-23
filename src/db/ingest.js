@@ -88,7 +88,9 @@ export async function pullInbox() {
       if (parsed) {
         await addPending({
           ...parsed,
-          occurred_at: parsed.occurredAt,
+          // Many wallets state no date. The moment it was forwarded is the next
+          // best thing; "now" would be whenever the app was next opened.
+          occurred_at: parsed.occurredAt || row.created_at,
           // The server row id keeps a re-pull from double-adding.
           source_key: `inbox:${row.id}`,
         });

@@ -1,5 +1,7 @@
 /* Protocol tests with an in-memory Supabase RPC, including concurrent callers. */
+import { readdirSync, readFileSync } from 'node:fs';
 import { syncFundingSnapshot } from '../src/db/funding-sync.js';
+import { pullPages } from '../src/db/pull-pages.js';
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -100,5 +102,39 @@ check('an account switch cannot publish the remembered prior-account snapshot',
 check('a switched account with no cloud row clears the old local snapshot only after a successful read',
   await syncFundingSnapshot({ client: asUser(scoped.client, 'c'), userId: 'c', localSnapshot: first, rememberedOwnerId: 'a' }),
   { skipped: false, snapshot: null, ownerId: null, clearLocal: true, published: false });
+
+/* The transaction pager. The fake answers the same filters PostgREST does. */
+function transactionsClient(rows) {
+  return { from: () => ({ select: () => {
+    let out = [...rows];
+    const query = {
+      gt: (key, value) => { out = out.filter((r) => r[key] > value); return query; },
+      eq: (key, value) => { out = out.filter((r) => r[key] === value); return query; },
+      order: (key) => { out.sort((a, b) => (a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0)); return query; },
+      limit: async (n) => ({ data: out.slice(0, n), error: null }),
+      range: async (from, to) => ({ data: out.slice(from, to + 1), error: null }),
+    };
+    return query;
+  } }) };
+}
+{
+  // 300 ordinary rows, 1,200 stamped by one statement, 20 after them.
+  const rows = Array.from({ length: 1520 }, (_, i) => ({
+    id: String(i).padStart(5, '0'),
+    updated_at: new Date(Date.UTC(2026, 7, 1) + Math.min(i, 300) * 1000 + Math.max(0, i - 1499) * 1000).toISOString(),
+  }));
+  const got = new Set();
+  await pullPages(transactionsClient(rows), {
+    cursor: '1970-01-01T00:00:00.000Z',
+    apply: async (page) => { for (const r of page) got.add(r.id); },
+    advance: async () => {},
+  });
+  check('a page ending inside one bulk update still brings every row', got.size, rows.length);
+
+  const dir = new URL('../supabase/migrations/', import.meta.url);
+  const sql = readdirSync(dir).sort().map((f) => readFileSync(new URL(f, dir), 'utf8')).join('\n');
+  const stamps = [...sql.matchAll(/create trigger transactions_touch_updated_at\s+before ([a-z ]+) on transactions/g)];
+  check('the server stamps inserts as well as updates', stamps.at(-1)?.[1], 'insert or update');
+}
 
 if (failures) process.exitCode = 1;

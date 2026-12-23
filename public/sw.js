@@ -5,7 +5,8 @@
  * every build, so a hardcoded list would go stale silently.
  *
  * Strategy:
- *   navigation  -> network-first, fall back to the cached shell (offline launch)
+ *   navigation  -> network-first, fall back to the cached shell (offline launch,
+ *                  or the host answering with an error page)
  *   same-origin -> stale-while-revalidate (instant, self-healing)
  *   everything else (Supabase, Claude) -> straight to network, never cached
  */
@@ -37,8 +38,13 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
+      // A share-sheet launch carries the payment text in the query. The page
+      // reads it from its own address; the host has no business seeing it.
+      fetch(url.search ? url.origin + url.pathname : request)
         .then((res) => {
+          if (!res.ok && res.type !== 'opaqueredirect') {
+            return caches.match(SHELL).then((shell) => shell || res);
+          }
           const copy = res.clone();
           caches.open(CACHE).then((c) => c.put(SHELL, copy));
           return res;

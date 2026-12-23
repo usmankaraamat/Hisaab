@@ -42,6 +42,9 @@ const SYNONYMS = {
 
 const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
 const iso = (d) => d.toISOString();
+// Windows are inclusive at both ends, here and in the History filter the answer
+// links to, so "yesterday" has to stop just short of today.
+const before = (d) => new Date(new Date(d).getTime() - 1).toISOString();
 
 /** Resolve the time window named in the question; default is this period. */
 function windowFor(q, now) {
@@ -49,7 +52,7 @@ function windowFor(q, now) {
   if (/\byesterday\b/.test(q)) {
     const y = new Date(today);
     y.setDate(today.getDate() - 1);
-    return { from: iso(y), to: iso(today), label: 'yesterday' };
+    return { from: iso(y), to: before(today), label: 'yesterday' };
   }
   if (/\btoday\b/.test(q)) return { from: iso(today), to: null, label: 'today' };
   if (/\b(this )?week\b/.test(q)) {
@@ -60,7 +63,7 @@ function windowFor(q, now) {
   if (/\b(last|previous|prev)\s+month\b/.test(q)) {
     const cur = calendarPeriod(now);
     const prev = calendarPeriod(new Date(new Date(cur.periodStart).getTime() - 1));
-    return { from: prev.periodStart, to: prev.periodEnd, label: 'last month' };
+    return { from: prev.periodStart, to: before(prev.periodEnd), label: 'last month' };
   }
   if (/\b(this )?year\b/.test(q)) {
     return { from: iso(new Date(now.getFullYear(), 0, 1)), to: null, label: 'this year' };

@@ -252,7 +252,7 @@ function leftCard(b) {
 
   return card(
     'Money left',
-    `<div class="big ${short ? 'down' : ''}">${formatMinor(b.safeToSpendMinor)}</div>
+    `<div class="big ${short ? 'down' : ''}">${signedMinor(b.safeToSpendMinor)}</div>
      <p class="big-sub">${
        b.dailyMinor === null
          ? 'safe to spend'
@@ -262,7 +262,7 @@ function leftCard(b) {
                b.daysLeft === 1 ? '' : 's'
              }`
      }</p>
-     ${row('In the wallet', formatMinor(b.cashMinor))}
+     ${row('In the wallet', signedMinor(b.cashMinor))}
      ${
        b.savingsTargetMinor
          ? row(

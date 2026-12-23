@@ -27,13 +27,21 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const CADENCES = ['monthly', 'fortnightly', 'weekly', 'quarterly'];
 
-/** The next occurrence after a given one, one cadence step later. */
-export function nextDueAfter(fromISO, cadence) {
+/**
+ * The next occurrence after a given one, one cadence step later. `day` is the
+ * day of the month the bill belongs to: rent due on the 31st falls on the last
+ * day of a shorter month and returns to the 31st after it.
+ */
+export function nextDueAfter(fromISO, cadence, day = null) {
   const d = new Date(fromISO);
   if (cadence === 'weekly') d.setDate(d.getDate() + 7);
   else if (cadence === 'fortnightly') d.setDate(d.getDate() + 14);
-  else if (cadence === 'quarterly') d.setMonth(d.getMonth() + 3);
-  else d.setMonth(d.getMonth() + 1); // monthly is the default
+  else {
+    const wanted = day ?? d.getDate();
+    d.setDate(1);
+    d.setMonth(d.getMonth() + (cadence === 'quarterly' ? 3 : 1)); // monthly is the default
+    d.setDate(Math.min(wanted, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()));
+  }
   return d.toISOString();
 }
 
@@ -51,12 +59,13 @@ export function dueSchedules(schedules, now = new Date()) {
  */
 export function advanceSchedule(schedule, now = new Date()) {
   const t = now.getTime();
+  const day = schedule.day ?? new Date(schedule.nextDue).getDate();
   let next = schedule.nextDue;
   let guard = 0;
   while (new Date(next).getTime() <= t && guard++ < 600) {
-    next = nextDueAfter(next, schedule.cadence);
+    next = nextDueAfter(next, schedule.cadence, day);
   }
-  return { ...schedule, nextDue: next };
+  return { ...schedule, day, nextDue: next };
 }
 
 /** A stable key for one occurrence, so surfacing it twice lands in the inbox once. */
@@ -74,7 +83,7 @@ export function scheduleKey(schedule) {
  *
  * Only outgoing schedules count — an expected salary is not a bill. An
  * occurrence already paid is dropped: a payment logged under the same name
- * within a week before its due date (or any time since) means the money has
+ * within a week before its due date (three days if weekly, or any time since) means the money has
  * already left and is in the balance, and listing it again would count it
  * twice. An occurrence overdue but not yet paid stays — it is still owed.
  */
@@ -90,11 +99,14 @@ export function upcomingBills(schedules, rows = [], { now = new Date(), until } 
       .filter((r) => !r.deleted && r.direction === 'out' && groupKey(r.raw_name) === key)
       .map((r) => new Date(r.occurred_at).getTime());
 
+    const day = s.day ?? new Date(s.nextDue).getDate();
+    // Half a cycle for a weekly bill, or last week's payment would settle this week's.
+    const early = (s.cadence === 'weekly' ? 3 : 7) * DAY_MS;
     let due = s.nextDue;
     let guard = 0;
     while (new Date(due).getTime() <= untilMs && guard++ < 60) {
       const dueMs = new Date(due).getTime();
-      const paid = paidAt.some((t) => t >= dueMs - 7 * DAY_MS && t <= nowMs);
+      const paid = paidAt.some((t) => t >= dueMs - early && t <= nowMs);
       if (!paid) {
         out.push({
           id: s.id,
@@ -106,7 +118,7 @@ export function upcomingBills(schedules, rows = [], { now = new Date(), until } 
           overdue: dueMs <= nowMs,
         });
       }
-      due = nextDueAfter(due, s.cadence);
+      due = nextDueAfter(due, s.cadence, day);
     }
   }
 

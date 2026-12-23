@@ -7,7 +7,7 @@
  */
 
 import { parseEntry } from './parse.js';
-import { planEntry, parseReimbursement, parseFromClause } from './split.js';
+import { planEntry, planPayment, parseReimbursement, parseFromClause } from './split.js';
 import { knownNames, suggestChips, invalidate } from './predict.js';
 import {
   addTransaction,
@@ -737,11 +737,13 @@ export async function renderAdd(root) {
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const rows = readItems();
-      if (rows.some((r) => !r.name || !r.amtMinor)) return;
+      if (submit.disabled || rows.some((r) => !r.name || !r.amtMinor)) return;
+      // A second tap while the first is still writing would log it twice.
+      submit.disabled = true;
       const potsBefore = await potsNow();
 
       for (const it of rows) {
-        const plan = planEntry(it.name, it.amtMinor, p.direction, { knownPeople: people });
+        const plan = planPayment(it.name, it.amtMinor, p.direction, { knownPeople: people });
         if (plan) {
           await addTransactions(
             plan.rows.map((r) => ({ ...r, occurred_at: p.occurred_at })),

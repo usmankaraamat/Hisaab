@@ -3,10 +3,11 @@ import {
   allTransactions,
   addTransaction,
   updateTransaction,
-  countTransactions,
   countEvents,
   resetAll,
   setFundingSnapshot,
+  exportBackup,
+  restoreBackup,
   getMeta,
   setMeta,
   newId,
@@ -14,6 +15,7 @@ import {
 import { formatMinor, toMinor } from '../lib/money.js';
 import { budgetSummary, RECONCILE } from '../lib/budget.js';
 import { isFundingSnapshot } from '../lib/funding.js';
+import { parseBackup } from '../lib/backup.js';
 import { makeFundingTransfer } from '../lib/transfers.js';
 import { SPEND_CATEGORIES, CATEGORIES } from '../lib/categories.js';
 import { invalidate } from '../capture/predict.js';
@@ -280,9 +282,27 @@ export async function renderSettings(root, params) {
       </div>
 
       <div class="card">
-        <h3>Download a backup</h3>
-        <p class="hint">Downloads your entries as a Bluecoins-compatible CSV file.</p>
-        <button type="button" id="export">Download backup</button>
+        <h3>Back up and restore</h3>
+        <p class="hint">
+          One file with everything: entries, people and debts, balances, budgets, rules and
+          recurring payments. Your sign-in, Gemini key and notification token are left out.
+          Anyone who opens the file can read it, so keep it somewhere private.
+        </p>
+        <button type="button" id="backup">Download backup</button>
+        <p id="backup-msg" class="hint"></p>
+        <label class="stack">Restore from a backup
+          <input type="file" id="restore-file" accept=".json,application/json" />
+        </label>
+        <div id="restore-result"></div>
+      </div>
+
+      <div class="card">
+        <h3>Spreadsheet (CSV)</h3>
+        <p class="hint">
+          Your entries as a list for Excel, Google Sheets or Bluecoins. Not a backup: people,
+          debts, balances and settings are not in it.
+        </p>
+        <button type="button" id="export">Download spreadsheet</button>
       </div>
 
       <div class="card">
@@ -658,7 +678,7 @@ export async function renderSettings(root, params) {
       : b.cashMinor;
     const sourceLabel = source === 'other' ? 'other bank money' : 'essential account';
     reconNow.textContent =
-      `The app thinks your ${b.funding ? sourceLabel : 'cash'} is ${formatMinor(trackedMinor)}.` +
+      `The app thinks your ${b.funding ? sourceLabel : 'cash'} is ${signedMinor(trackedMinor)}.` +
       (last
         ? ` Last counted ${new Date(last.at).toLocaleDateString()}, ${
             last.driftMinor === 0
@@ -1165,8 +1185,7 @@ Content-Type: text/plain
   }
 
   async function refreshStats() {
-    const [txns, evts, rows] = await Promise.all([
-      countTransactions(),
+    const [evts, rows] = await Promise.all([
       countEvents(),
       allTransactions(),
     ]);
@@ -1178,7 +1197,7 @@ Content-Type: text/plain
       }))
     );
     stats.innerHTML = `
-      <dt>Transactions</dt><dd>${txns}</dd>
+      <dt>Transactions</dt><dd>${rows.length}</dd>
       <dt>Log events</dt><dd>${evts}</dd>
       ${
         s
@@ -1214,23 +1233,107 @@ Content-Type: text/plain
                <p class="hint">Check these against the source file before trusting the import.</p>`
             : ''
         }
-        ${errors.length ? `<p class="warn">${errors.length} row(s) skipped:</p><pre>${errors.slice(0, 10).join('\n')}</pre>` : ''}`;
+        ${errors.length ? `<p class="warn">${errors.length} row(s) skipped:</p><pre>${escapeHtml(errors.slice(0, 10).join('\n'))}</pre>` : ''}`;
 
       await refreshStats();
     } catch (err) {
-      result.innerHTML = `<p class="warn">Import failed: ${err.message}</p>`;
+      result.innerHTML = `<p class="warn">Import failed: ${escapeHtml(err.message)}</p>`;
     }
   });
 
   root.querySelector('#export').addEventListener('click', async () => {
-    const rows = await allTransactions();
-    const blob = new Blob([toBluecoinsCsv(rows)], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `hisaab-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    download(toBluecoinsCsv(await allTransactions()), 'text/csv;charset=utf-8', `hisaab-${today()}.csv`);
+  });
+
+  /* Backup and restore. The file is read and explained first; nothing is
+   * written until the button under the explanation is pressed. */
+  const backupMsg = root.querySelector('#backup-msg');
+  const restoreFile = root.querySelector('#restore-file');
+  const restoreResult = root.querySelector('#restore-result');
+
+  const lastBackup = await getMeta('backup.last', null);
+  const age = lastBackup ? Math.floor((Date.now() - new Date(lastBackup).getTime()) / 86400000) : null;
+  backupMsg.textContent = age === null ? 'No backup made on this device yet.'
+    : age <= 0 ? 'Last backup: within the last day.' : `Last backup: ${plural(age, 'day', 'days')} ago.`;
+  if (age === null || age > 14) backupMsg.className = 'warn';
+
+  root.querySelector('#backup').addEventListener('click', async () => {
+    try {
+      const user = isConfigured() ? await currentUser() : null;
+      const backup = await exportBackup({ ownerId: user?.id ?? null });
+      const name = `hisaab-backup-${today()}.json`;
+      download(JSON.stringify(backup), 'application/json', name);
+      const live = backup.transactions.filter((r) => !r.deleted).length;
+      await setMeta('backup.last', new Date().toISOString());
+      backupMsg.className = 'ok';
+      backupMsg.textContent = `Saved ${plural(live, 'entry', 'entries')} to ${name}. Copy it off this phone too.`;
+    } catch (err) {
+      backupMsg.className = 'warn';
+      backupMsg.textContent = `Backup failed: ${err.message}`;
+    }
+  });
+
+  /** The balances a set of rows and settings add up to, in one line. */
+  function balanceLine(rows, settings) {
+    const b = budgetSummary(rows.filter((r) => !r.deleted), {
+      opening: settings['budget.opening'] ?? null,
+      savingsTargetMinor: Number(settings['budget.savingsTarget']) || 0,
+      funding: settings['budget.funding'] ?? null,
+    });
+    return b.funding
+      ? `Essential ${signedMinor(b.essentialMinor)}, Other ${signedMinor(b.otherMinor)}`
+      : `Cash ${signedMinor(b.cashMinor)}`;
+  }
+
+  restoreFile.addEventListener('change', async () => {
+    const file = restoreFile.files?.[0];
+    if (!file) return;
+    restoreResult.innerHTML = '<p class="hint">Reading…</p>';
+    try {
+      const backup = parseBackup(await file.text());
+      const user = isConfigured() ? await currentUser() : null;
+      if (user && backup.ownerId && backup.ownerId !== user.id) {
+        throw new Error('This backup belongs to a different Hisaab account. Sign in to that account first.');
+      }
+      const { plan, current } = await restoreBackup(backup, { dryRun: true });
+      const changes = plan.put.length + plan.filled.length + plan.pending.length;
+      const after = new Map(current.transactions.map((r) => [r.id, r]));
+      for (const r of plan.put) after.set(r.id, r);
+
+      restoreResult.innerHTML = `
+        <dl class="reconcile">
+          <dt>Backup made</dt><dd>${backup.exportedAt ? new Date(backup.exportedAt).toLocaleString() : 'unknown'}</dd>
+          <dt>Entries to add</dt><dd>${plan.added}</dd>
+          <dt>Older entries to update</dt><dd>${plan.updated}</dd>
+          <dt>Already here</dt><dd>${plan.unchanged}</dd>
+          ${plan.keptNewer ? `<dt>Newer here, kept</dt><dd>${plan.keptNewer}</dd>` : ''}
+          ${plan.pending.length ? `<dt>Waiting to be resolved</dt><dd>${plan.pending.length}</dd>` : ''}
+          <dt>Balance now</dt><dd>${balanceLine(current.transactions, current.settings)}</dd>
+          <dt>Balance after</dt><dd>${balanceLine([...after.values()], { ...current.settings, ...plan.settings })}</dd>
+        </dl>
+        ${plan.filled.length ? `<p class="hint">Settings to bring back: ${escapeHtml(plan.filled.join(', '))}.</p>` : ''}
+        ${plan.keptSettings.length ? `<p class="hint">Already set on this device, so left as they are: ${escapeHtml(plan.keptSettings.join(', '))}.</p>` : ''}
+        ${backup.errors.length ? `<p class="warn">${backup.errors.length} damaged item(s) will be left out:</p><pre>${escapeHtml(backup.errors.slice(0, 10).join('\n'))}</pre>` : ''}
+        ${changes ? '<button type="button" id="do-restore">Restore</button>' : '<p class="ok">Everything in this backup is already here.</p>'}`;
+
+      const button = restoreResult.querySelector('#do-restore');
+      button?.addEventListener('click', async () => {
+        button.disabled = true;
+        try {
+          const { plan: did } = await restoreBackup(backup);
+          restoreFile.value = '';
+          restoreResult.innerHTML = `<p class="ok">Restored. Added ${plural(did.added, 'entry', 'entries')}, updated ${did.updated}.</p>`;
+          invalidate();
+          syncNow().catch(() => {});
+          await refreshData();
+        } catch (err) {
+          button.disabled = false;
+          restoreResult.insertAdjacentHTML('beforeend', `<p class="warn">Restore failed, nothing was changed: ${escapeHtml(err.message)}</p>`);
+        }
+      });
+    } catch (err) {
+      restoreResult.innerHTML = `<p class="warn">${escapeHtml(err.message)}</p>`;
+    }
   });
 
   root.querySelector('#reset').addEventListener('click', async () => {
@@ -1240,20 +1343,22 @@ Content-Type: text/plain
     await refreshStats();
   });
 
-  await Promise.all([
-    refreshStats(),
-    refreshAccount(),
-    refreshBudget(),
-    refreshFunding(),
-    refreshGoal(),
-    refreshRecon(),
-    refreshCatBudgets(),
-    refreshRules(),
-    refreshSchedules(),
-    refreshPlan(),
-    refreshIngest(),
-    refreshFeedbackIdentity(),
-  ]);
+  /** Every part of this screen that shows stored data, which a restore replaces. */
+  function refreshData() {
+    return Promise.all([
+      refreshStats(),
+      refreshBudget(),
+      refreshFunding(),
+      refreshGoal(),
+      refreshRecon(),
+      refreshCatBudgets(),
+      refreshRules(),
+      refreshSchedules(),
+      refreshPlan(),
+    ]);
+  }
+
+  await Promise.all([refreshData(), refreshAccount(), refreshIngest(), refreshFeedbackIdentity()]);
 
   if (params?.get('focus') === 'plan') {
     const section = planIncome.closest('details');
@@ -1280,7 +1385,7 @@ function organiseSettings(root) {
     ['Balances & budget', 'Set what you have, what to protect, and where to slow down.', ['Monthly plan', 'Current balances', 'Monthly spending setup', 'Savings goal', 'Category budgets'], false],
     ['Recurring payments', 'Keep regular bills and income from slipping past.', ['Recurring & reminders'], false],
     ['Automatic categories', 'File familiar purchases the same way every time.', ['Category rules'], false],
-    ['Backup & corrections', 'Fix a balance, move old data, or download a copy.', ['Correct a balance', 'Import from Bluecoins', 'Download a backup', 'Data on this device'], false],
+    ['Backup & corrections', 'Fix a balance, move old data, or download a copy.', ['Correct a balance', 'Back up and restore', 'Import from Bluecoins', 'Spreadsheet (CSV)', 'Data on this device'], false],
     ['Review & privacy', 'Send an idea and choose whether to share anonymous counts.', ['Review Hisaab'], false],
     ['Reset', 'Start over on this device.', ['Erase local data'], false],
   ];
@@ -1304,6 +1409,21 @@ function organiseSettings(root) {
 
 function pad(n, w = 2) {
   return String(n).padStart(w, '0');
+}
+
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const signedMinor = (minor) => formatMinor(minor, { sign: minor < 0 ? '−' : '' });
+
+/** The local date, for file names: before 5am here, UTC is still yesterday. */
+const today = () => localStamp(new Date()).slice(0, 10);
+
+function download(text, type, name) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 /** Local wall-clock, matching what Bluecoins writes. */

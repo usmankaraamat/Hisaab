@@ -53,7 +53,7 @@ function toMinorFromString(s) {
   return Math.round(n * 100);
 }
 
-const AMOUNT = String.raw`(?:Rs\.?|PKR|PKR\.|RS)\s*([\d,]+(?:\.\d+)?)`;
+const AMOUNT = String.raw`(?:Rs\.?|PKR|PKR\.|RS|₨)\s*([\d,]+(?:\.\d+)?)`;
 
 /**
  * The amount, taken from the clause that states the movement rather than the
@@ -71,20 +71,24 @@ function readAmount(text) {
     if (m) return toMinorFromString(m[1]);
   }
   // Fall back to the first figure, but never a zero fee: drop fee clauses first.
-  const cleaned = text.replace(/fee[^.]*?(?:Rs\.?|PKR)\s*[\d,.]+/gi, '');
+  const cleaned = text.replace(/fee[^.]*?(?:Rs\.?|PKR|₨)\s*[\d,.]+/gi, '');
   const m = new RegExp(AMOUNT, 'i').exec(cleaned);
   return m ? toMinorFromString(m[1]) : null;
 }
 
-/** Which way the money went, read off the verb that sits next to the amount. */
+const OUT = /\b(?:sent|debited|withdrawn|paid to|transferred to|purchase|spent|deducted)\b/i;
+const IN = /\b(?:received|credited|deposit(?:ed)?|added|refunded|cash ?back)\b/i;
+
+/**
+ * Which way the money went. A message can hold both kinds of verb ("you have
+ * received Rs. 500 sent by Ali"); the first one states the movement and the
+ * later one only describes it.
+ */
 function readDirection(text) {
-  if (/\b(?:sent|debited|withdrawn|paid to|transferred to|purchase|spent|deducted)\b/i.test(text)) {
-    return 'out';
-  }
-  if (/\b(?:received|credited|deposit(?:ed)?|added|refunded|cash ?back)\b/i.test(text)) {
-    return 'in';
-  }
-  return null;
+  const out = OUT.exec(text);
+  const into = IN.exec(text);
+  if (out && into) return out.index < into.index ? 'out' : 'in';
+  return out ? 'out' : into ? 'in' : null;
 }
 
 /* Bank/account qualifiers that trail a person's name in these messages and are

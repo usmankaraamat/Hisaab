@@ -2134,3 +2134,10 @@ button { -webkit-tap-highlight-color: transparent; }
 .spending .bills-line { margin: 10px 0 0; font-size: .8rem; }
 .spending .bills-line b.down { color: var(--danger); }
 .allowance-bills { opacity: .85; }
+
+/* Text buttons look like text but are tapped with a thumb: the touch area is
+ * grown around them, so nothing on screen moves. */
+.link, .allowance-action { position: relative; }
+.link::after, .allowance-action::after { content: ''; position: absolute; inset: -11px -6px; }
+.rule-row .link { min-height: 40px; }
+.check-row, .ingest-toggle { min-height: 40px; }

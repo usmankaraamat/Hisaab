@@ -11,13 +11,17 @@
 
 import { supabase, currentUser, isConfigured } from './supabase.js';
 import {
-  unsynced, markSynced, upsertFromServer, getMeta, setMeta,
+  unsynced, countRestored, markSynced, upsertFromServer, getMeta, setMeta,
   fundingSnapshotState, setFundingSnapshot,
 } from './local.js';
 import { syncFundingSnapshot } from './funding-sync.js';
+import { PAGE, pullPages } from './pull-pages.js';
 
-const CURSOR = 'sync.cursor';
-const PAGE = 500;
+/* One cursor per account: a second login on the same browser must not start from
+ * where the first one stopped. Moving off the old shared `sync.cursor` key also
+ * makes every device re-read the full history once, which recovers rows that
+ * were skipped before inserts were stamped by the server (migration 0011). */
+const cursorKey = (userId) => `sync.cursor:${userId}`;
 
 /** Local record -> server row. Drops the local-only index helpers. */
 export function transactionToSyncRow(rec, userId) {
@@ -92,7 +96,6 @@ export async function push() {
   const pending = await unsynced();
   if (!pending.length) return { pushed: 0 };
 
-  const startedAt = new Date().toISOString();
   let pushed = 0;
 
   for (let i = 0; i < pending.length; i += PAGE) {
@@ -110,7 +113,7 @@ export async function push() {
       throw error;
     }
 
-    await markSynced(batch.map((r) => r.id), startedAt);
+    await markSynced(batch);
     pushed += batch.length;
   }
 
@@ -122,34 +125,13 @@ export async function pull() {
   const user = await currentUser();
   if (!sb || !user) return { pulled: 0 };
 
-  // Epoch on first run, so an empty device gets the full history.
-  let cursor = await getMeta(CURSOR, '1970-01-01T00:00:00.000Z');
-  let pulled = 0;
-
-  for (;;) {
-    const { data, error } = await sb
-      .from('transactions')
-      .select('*')
-      .gt('updated_at', cursor)
-      .order('updated_at', { ascending: true })
-      .limit(PAGE);
-    if (error) throw error;
-    if (!data?.length) break;
-
-    await upsertFromServer(data.map(transactionFromSyncRow));
-    pulled += data.length;
-
-    const last = data[data.length - 1].updated_at;
-    // Guard against a page whose rows all share one timestamp, which would
-    // otherwise loop forever on the same cursor.
-    if (last === cursor) break;
-    cursor = last;
-    await setMeta(CURSOR, cursor);
-
-    if (data.length < PAGE) break;
-  }
-
-  return { pulled };
+  const key = cursorKey(user.id);
+  return pullPages(sb, {
+    // Epoch on first run, so an empty device gets the full history.
+    cursor: await getMeta(key, '1970-01-01T00:00:00.000Z'),
+    apply: (rows) => upsertFromServer(rows.map(transactionFromSyncRow)),
+    advance: (cursor) => setMeta(key, cursor),
+  });
 }
 
 /** Synchronise the write-once starting balances before ordinary rows. */
@@ -188,7 +170,8 @@ export async function syncFundingSettings(sb, user) {
 
 let inFlight = null;
 
-/** Push then pull. Concurrent calls share the one run. */
+/** Push then pull. After a restore, pull first: the server may hold later edits
+ * than the backup did, and pushing blind would undo them. Concurrent calls share the one run. */
 export function syncNow() {
   if (inFlight) return inFlight;
   inFlight = (async () => {
@@ -197,9 +180,10 @@ export function syncNow() {
     const user = await currentUser();
     if (!sb || !user) return { pushed: 0, pulled: 0, fundingAdopted: false, skipped: true };
     const funding = await syncFundingSettings(sb, user);
+    const early = (await countRestored()) ? await pull() : { pulled: 0 };
     const { pushed } = await push();
     const { pulled } = await pull();
-    return { pushed, pulled, fundingAdopted: funding.adopted, skipped: false };
+    return { pushed, pulled: early.pulled + pulled, fundingAdopted: funding.adopted, skipped: false };
   })().finally(() => {
     inFlight = null;
   });

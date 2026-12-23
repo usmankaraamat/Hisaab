@@ -196,8 +196,10 @@ export function planEntry(name, amountMinor, direction = 'out', { knownPeople = 
   }
 
   // Someone else paid. One row, and the debt points the other way.
+  // "Gift from Ali" on money received is Ali giving, not Ali paying a shop: only
+  // a loan can both arrive and be owed.
   const from = parseFromClause(name);
-  if (from) {
+  if (from && (direction === 'out' || from.cashLoan)) {
     return {
       kind: 'borrowed',
       // A cash loan says outright what it is; a purchase does not, so an
@@ -258,4 +260,16 @@ export function planEntry(name, amountMinor, direction = 'out', { knownPeople = 
   }
 
   return { kind: 'split', auto, item, people, includesMe, rows };
+}
+
+/**
+ * `planEntry` for a payment that is known to have happened.
+ *
+ * A debit notification proves money left the account, so a reading in which it
+ * did not ("chicken from Metro": Metro paid, you owe them) or in which it
+ * arrived cannot be right. Only a split survives; the rest is a plain entry.
+ */
+export function planPayment(name, amountMinor, direction, options) {
+  const plan = planEntry(name, amountMinor, direction, options);
+  return plan && direction === 'out' && plan.kind !== 'split' ? null : plan;
 }

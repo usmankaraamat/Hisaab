@@ -294,7 +294,9 @@ async function paint(body, controls) {
   // Group by calendar day, newest first. listTransactions already sorts.
   const groups = new Map();
   for (const r of shown) {
-    const key = r.occurred_at.slice(0, 10);
+    // The local day: slicing the UTC string files anything before 05:00 in
+    // Pakistan under the day before.
+    const key = toDateInput(r.occurred_at);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(r);
   }
@@ -524,7 +526,10 @@ function editor(r, body, controls) {
 
     if (!name) return fail('A name is required.');
     if (amountMinor === null || amountMinor <= 0) return fail('Enter an amount above zero.');
-    const occurredAt = when ? new Date(when) : new Date(r.occurred_at);
+    // The field holds minutes only, so an untouched one would shave the seconds
+    // off and could move the row to the other side of the balance snapshot.
+    const moved = when && when !== toLocalInput(r.occurred_at);
+    const occurredAt = new Date(moved ? when : r.occurred_at);
     if (Number.isNaN(occurredAt.getTime())) return fail('That date is not valid.');
 
     const patch = {

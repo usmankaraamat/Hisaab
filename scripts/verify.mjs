@@ -20,7 +20,7 @@ import { parseBluecoins } from '../src/import/bluecoins.js';
 import { stableId } from '../src/db/local.js';
 import { formatMinor } from '../src/lib/money.js';
 import { parseRoute, groupKey, displayName, templateText } from '../src/capture/normalize.js';
-import { planEntry } from '../src/capture/split.js';
+import { planEntry, planPayment } from '../src/capture/split.js';
 import { balances, ledgerTotals } from '../src/lib/ledger.js';
 import { budgetSummary, categoryTotals, categoryBudgets, calendarPeriod, spendPace, ON_OTHERS, RECONCILE } from '../src/lib/budget.js';
 import { findDuplicate } from '../src/lib/dupes.js';
@@ -44,6 +44,9 @@ import {
 import { answerQuery } from '../src/lib/query.js';
 import { questionTerms, itemTotal, topItems } from '../src/lib/items.js';
 import { payeeKey, learnPayee, recallPayee, forgetPayee } from '../src/lib/payees.js';
+import {
+  buildBackup, parseBackup, planRestore, BACKUP_SETTINGS, NOT_BACKED_UP, RESTORED,
+} from '../src/lib/backup.js';
 import { normalisePlan, planPeriod, matchFixed, fixedTerms, planPace } from '../src/lib/plan.js';
 import {
   rideSurge,
@@ -162,6 +165,21 @@ console.log(`\n  spent    ${formatMinor(summary.spentMinor)}`);
 console.log(`  received ${formatMinor(summary.receivedMinor)}`);
 console.log(`  range    ${summary.min.slice(0, 10)} -> ${summary.max.slice(0, 10)} (${summary.days} days)`);
 }
+
+console.log('\n--- notifications: direction and currency sign ---');
+const dirOf = (text) => parseNotification(text)?.direction ?? null;
+check('received money "sent by" someone is still income', dirOf('You have received Rs. 500 sent by Ali'), 'in');
+check('cashback on a purchase is income', dirOf('Rs 50 cashback added for your purchase'), 'in');
+check('a debit the payee "received" is still a debit', dirOf('PKR 500 debited from your A/C, received by Ali'), 'out');
+check('the rupee sign is read as an amount', parseNotification('₨ 700 sent to Shop')?.amountMinor, 70000);
+
+console.log('\n--- a payment that happened moves money ---');
+const seen = { knownPeople: ['Metro'] };
+check('a debit "from" a known name is not a debt', planPayment('chicken from Metro', 90000, 'out', seen), null);
+check('typed by hand it is still offered as one', planEntry('chicken from Metro', 90000, 'out', seen)?.kind, 'borrowed');
+check('a debit "for" someone still splits', planPayment('chicken for Metro', 90000, 'out', seen)?.kind, 'split');
+check('a gift received is not a debt', planEntry('gift from Metro', 90000, 'in', seen), null);
+check('a cash loan received still is', planPayment('loan from Metro', 90000, 'in', seen)?.kind, 'borrowed');
 
 console.log('\n--- cross-device import ids ---');
 // Two devices importing the same export must converge on one row, or the second
@@ -416,6 +434,20 @@ check('the same pattern on a bill still is',
 console.log('\n--- recurring schedules ---');
 check('a monthly schedule steps by a month',
   nextDueAfter('2026-01-15T09:00:00.000Z', 'monthly').slice(0, 10), '2026-02-15');
+{
+  const at = (y, m, d) => new Date(y, m - 1, d, 9).toISOString();
+  const days = [];
+  let rent = { id: 'rent', name: 'Rent', cadence: 'monthly', nextDue: at(2026, 1, 31) };
+  for (let i = 0; i < 4; i++) {
+    rent = advanceSchedule(rent, new Date(rent.nextDue));
+    days.push(new Date(rent.nextDue).getDate());
+  }
+  check('a bill on the 31st stays at month end and comes back', days, [28, 31, 30, 31]);
+  const cleaner = [{ id: 'c', name: 'Cleaner', amountMinor: 100000, direction: 'out', cadence: 'weekly', nextDue: at(2026, 8, 17) }];
+  const paid = [{ raw_name: 'Cleaner', direction: 'out', amount_minor: 100000, occurred_at: at(2026, 8, 10) }];
+  check('last week’s payment does not settle this week’s bill',
+    upcomingBills(cleaner, paid, { now: new Date(2026, 7, 11), until: new Date(2026, 7, 20) }).length, 1);
+}
 check('a weekly one steps by seven days',
   nextDueAfter('2026-01-15T09:00:00.000Z', 'weekly').slice(0, 10), '2026-01-22');
 const scheds = [
@@ -1423,6 +1455,92 @@ console.log('\n--- the monthly plan, and how fast it is going ---');
   check('comma-separated alternatives', fixedTerms({ name: 'Netflix, YouTube-Premium' }), ['netflix', 'youtube premium']);
   check('fixed costs and buffer that eat the income leave nothing to plan', planPace([], { ...plan, bufferMinor: 8000000 }, now).status, 'unfunded');
   check('no income, no plan', [normalisePlan({ payday: 5 }), planPace(rows, null, now)], [null, null]);
+}
+
+console.log('\n--- backup and restore ---');
+{
+  const uid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  const at = (d, h = 10) => new Date(Date.UTC(2026, 10, d, h)).toISOString();
+  const entry = (n, o = {}) => ({
+    id: uid(n), raw_name: `entry ${n}`, amount_minor: n * 1000, direction: 'out', currency: 'PKR',
+    occurred_at: at(n), created_at: at(n), updated_at: at(n), source: 'manual', category: 'Groceries',
+    counterparty_name: null, ledger_effect: null, funding_source: null, client_event_id: null,
+    ledger_settled: 0, deleted: 0, synced: 1, ...o,
+  });
+  const rows = [
+    entry(2),
+    entry(3, { counterparty_name: 'Test Person', ledger_effect: 'lent' }),
+    entry(4, { funding_source: 'other' }),
+    entry(5, { source: 'bluecoins', client_event_id: 'bluecoins:x' }),
+    entry(6, { deleted: 1 }),
+    entry(7, { source: 'funding_transfer', funding_source: 'other' }),
+  ];
+  const settings = {
+    'budget.funding': { essentialMinor: 5000000, otherMinor: 2000000, at: at(1) },
+    'budget.categories': { Groceries: 100000 },
+    schedules: [{ id: uid(90), name: 'Rent', amountMinor: 100, cadence: 'monthly', nextDue: at(28) }],
+  };
+  const waiting = [{ id: uid(80), amountMinor: 100, occurred_at: at(8), created_at: at(8) }];
+  const empty = { transactions: [], settings: {}, pending: [] };
+  const file = JSON.stringify(buildBackup(
+    { transactions: rows, settings: { ...settings, 'ingest.token': 'secret-token' }, pending: waiting, ownerId: uid(1) },
+    new Date(at(9))));
+  const backup = parseBackup(file);
+  const sum = (list, s) => {
+    const b = budgetSummary(list.filter((r) => !r.deleted), { funding: s['budget.funding'], now: new Date(at(20)) });
+    return [b.essentialMinor, b.otherMinor, b.spentMinor];
+  };
+
+  check('no token leaves in the file', /secret-token|ingest/.test(file), false);
+  check('a clean file has no errors', backup.errors, []);
+  const fresh = planRestore(backup, empty);
+  check('clean device: every row comes back whole',
+    fresh.put.map(({ synced, ...r }) => r), rows.map(({ synced, ...r }) => r));
+  check('clean device: live entries counted, deleted one carried quietly', [fresh.added, fresh.put.length], [5, 6]);
+  check('clean device: balances match', sum(fresh.put, fresh.settings), sum(rows, settings));
+  check('clean device: settings and waiting payments come back', [fresh.settings, fresh.pending], [settings, waiting]);
+  check('restored rows are marked for a careful sync', fresh.put.every((r) => r.synced === RESTORED), true);
+
+  const again = planRestore(backup, { transactions: fresh.put, settings: fresh.settings, pending: waiting });
+  check('second restore changes nothing',
+    [again.put.length, again.filled, again.keptSettings, again.pending], [0, [], [], []]);
+
+  const edited = rows.map((r) => (r.id === uid(2) ? { ...r, amount_minor: 1, updated_at: at(12) } : r));
+  const over = planRestore(backup, { transactions: edited, settings: { ...settings, 'budget.categories': {} }, pending: [] });
+  check('a newer local edit is kept', [over.put.length, over.keptNewer], [0, 1]);
+  check('a setting already here is kept and named', [over.settings, over.keptSettings], [{}, ['Category budgets']]);
+  const gone = planRestore(backup, { ...empty, transactions: [entry(2, { deleted: 1, updated_at: at(12) })] });
+  check('an entry deleted since is not brought back', gone.put.some((r) => r.id === uid(2)), false);
+  const stale = planRestore(backup, { ...empty, transactions: [entry(2, { amount_minor: 1, updated_at: at(1) })] });
+  check('an older local copy is updated', [stale.updated, stale.put.find((r) => r.id === uid(2)).amount_minor], [1, 2000]);
+  check('a cleared setting stays cleared',
+    planRestore(backup, { ...empty, settings: { schedules: null } }).settings.schedules, undefined);
+  const twin = planRestore(backup, { ...empty, transactions: [entry(50, { client_event_id: 'bluecoins:x', updated_at: at(1) })] });
+  check('same imported line under another id is not doubled',
+    [twin.put.some((r) => r.id === uid(5)), twin.put.some((r) => r.id === uid(50))], [false, true]);
+  check('server timestamps with an offset compare as instants',
+    planRestore(backup, { ...empty, transactions: rows.map((r) => ({ ...r, updated_at: r.updated_at.replace('.000Z', '.000123+00:00') })) }).put.length, 0);
+
+  const refuses = (text) => { try { parseBackup(text); return false; } catch (_) { return true; } };
+  check('refuses a cut-off, foreign, or newer file', [
+    file.slice(0, -40), '"Type","Date"', '{"transactions":[]}', file.replace('"version":1', '"version":99'),
+  ].map(refuses), [true, true, true, true]);
+  const damaged = parseBackup(JSON.stringify({ ...JSON.parse(file), transactions: [
+    rows[0], { ...rows[1], amount_minor: 'lots' }, { ...rows[2], id: '"><img>' }, null] }));
+  check('damaged entries are dropped and reported', [damaged.transactions.length, damaged.errors.length], [1, 3]);
+
+  /* A new setting has to be put on one of the two lists, or it would silently
+   * be missing from every backup. */
+  const known = new Set([...Object.keys(BACKUP_SETTINGS), ...NOT_BACKED_UP]);
+  const srcDir = join(here, '..', 'src');
+  const unlisted = new Set();
+  for (const rel of readdirSync(srcDir, { recursive: true })) {
+    if (!String(rel).endsWith('.js')) continue;
+    for (const [, key] of readFileSync(join(srcDir, String(rel)), 'utf8').matchAll(/[gs]etMeta\('([^']+)'/g)) {
+      if (!known.has(key)) unlisted.add(key);
+    }
+  }
+  check('every stored setting is backed up or left out on purpose', [...unlisted], []);
 }
 
 console.log('\n--- the lazy Supabase client is always awaited ---');

@@ -11,6 +11,7 @@
  */
 
 import { personKey } from '../capture/split.js';
+import { BACKUP_SETTINGS, RESTORED, buildBackup, planRestore } from '../lib/backup.js';
 
 /* Dev-only escape hatch for the visual harness in tools/preview.html, which
  * renders a real view against a real export without standing up IndexedDB —
@@ -442,27 +443,41 @@ export async function countEvents() {
 export async function unsynced() {
   const db = await openDB();
   const { t } = tx(db, ['transactions'], 'readonly');
-  return req(t.objectStore('transactions').index('synced').getAll(0));
+  const index = t.objectStore('transactions').index('synced');
+  const [edited, restored] = await Promise.all([req(index.getAll(0)), req(index.getAll(RESTORED))]);
+  return [...edited, ...restored];
 }
 
-/** Mark rows as pushed. Skips any row touched again since the push started. */
-export async function markSynced(ids, pushedAt) {
-  if (!ids.length) return;
+/** Restored rows whose server copy, if there is one, has not been seen yet. */
+export async function countRestored() {
+  const db = await openDB();
+  const { t } = tx(db, ['transactions'], 'readonly');
+  return req(t.objectStore('transactions').index('synced').count(RESTORED));
+}
+
+/** Mark rows as pushed. Skips any row edited since the copy that was sent. */
+export async function markSynced(sent) {
+  if (!sent.length) return;
   const db = await openDB();
   const { t, done } = tx(db, ['transactions'], 'readwrite');
   const store = t.objectStore('transactions');
-  for (const id of ids) {
+  for (const { id, updated_at } of sent) {
     const row = await req(store.get(id));
-    if (!row) continue;
-    if (pushedAt && row.updated_at > pushedAt) continue;
+    if (!row || row.updated_at !== updated_at) continue;
     store.put({ ...row, synced: 1 });
   }
   await done;
 }
 
 /**
- * Apply rows pulled from the server. Last-write-wins on `updated_at`, so a
- * local edit made while offline is not clobbered by an older server copy.
+ * Apply rows pulled from the server. A row still waiting to be pushed is left
+ * alone: it was edited while this sync was running, and the next push carries
+ * it. Everything else takes the server's copy. Comparing `updated_at` here
+ * would compare this device's clock with the server's, and a phone running a
+ * few minutes fast would silently refuse edits made on another device.
+ *
+ * A row restored from a backup is the exception. It can be weeks older than the
+ * server's copy, so the later of the two wins rather than whichever came last.
  * No event is logged: these are not local mutations.
  */
 export async function upsertFromServer(rows) {
@@ -474,7 +489,8 @@ export async function upsertFromServer(rows) {
 
   for (const row of rows) {
     const existing = await req(store.get(row.id));
-    if (existing && existing.updated_at > row.updated_at) continue;
+    if (existing && !existing.synced) continue;
+    if (existing?.synced === RESTORED && new Date(existing.updated_at) > new Date(row.updated_at)) continue;
     store.put({ ...existing, ...row, synced: 1 });
     applied++;
   }
@@ -602,6 +618,60 @@ export async function deletePending(id) {
   const { t, done } = tx(db, ['pending'], 'readwrite');
   t.objectStore('pending').delete(id);
   await done;
+}
+
+/* ------------------------------------------------------- backup and restore */
+
+/** Every row (deleted ones too), stored setting and waiting capture, read as one. */
+async function readEverything(t) {
+  const [transactions, meta, pending] = await Promise.all(
+    ['transactions', 'meta', 'pending'].map((name) => req(t.objectStore(name).getAll()))
+  );
+  const stored = new Map(meta.map((m) => [m.key, m.value]));
+  const settings = {};
+  for (const key of Object.keys(BACKUP_SETTINGS)) if (stored.has(key)) settings[key] = stored.get(key);
+  return { transactions, settings, pending, ownerId: stored.get(FUNDING_OWNER_META) ?? null };
+}
+
+/** The whole ledger as a plain object, ready to be written to a file. */
+export async function exportBackup({ ownerId = null } = {}) {
+  const db = await openDB();
+  const { t } = tx(db, ['transactions', 'meta', 'pending'], 'readonly');
+  const all = await readEverything(t);
+  return buildBackup({ ...all, ownerId: ownerId || all.ownerId });
+}
+
+/**
+ * Merge a parsed backup into this device; see lib/backup.js for the rules.
+ * With `dryRun` nothing is written. The plan is worked out inside the same
+ * transaction that applies it, so a sync or an edit that lands between the
+ * preview and the button cannot be overwritten.
+ */
+export async function restoreBackup(backup, { dryRun = false } = {}) {
+  const db = await openDB();
+  const stores = ['transactions', 'meta', 'pending', 'events'];
+  const { t, done } = tx(db, stores, dryRun ? 'readonly' : 'readwrite');
+  const current = await readEverything(t);
+  const plan = planRestore(backup, current);
+  if (dryRun) return { plan, current };
+
+  const now = new Date().toISOString();
+  for (const row of plan.put) {
+    t.objectStore('transactions').put(row);
+    t.objectStore('events').put({
+      event_id: newId(),
+      type: 'txn.restored',
+      txn_id: row.id,
+      payload: row,
+      created_at: now,
+    });
+  }
+  for (const [key, value] of Object.entries(plan.settings)) t.objectStore('meta').put({ key, value });
+  // The balances and the account they belong to travel together, always.
+  if (plan.settings[FUNDING_META]) t.objectStore('meta').put({ key: FUNDING_OWNER_META, value: backup.ownerId });
+  for (const p of plan.pending) t.objectStore('pending').put(p);
+  await done;
+  return { plan, current };
 }
 
 /** Wipe everything. Settings screen only, behind a confirm. */

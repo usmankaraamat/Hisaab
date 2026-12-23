@@ -86,7 +86,8 @@ const SETTINGS_HELP = {
     items: [
       '<b>Correct a balance:</b> enter what you actually have. Hisaab records the difference so your history still adds up.',
       '<b>Import from Bluecoins:</b> choose a Bluecoins CSV. Importing the same file again will not duplicate it.',
-      '<b>Download a backup:</b> exports a CSV you can keep or open elsewhere.',
+      '<b>Back up and restore:</b> saves everything to one file. Restoring adds what is missing and never replaces a newer entry, so it is safe to run twice.',
+      '<b>Spreadsheet (CSV):</b> a plain list of entries for Excel or Bluecoins. It cannot bring back balances or debts.',
       '<b>Data on this device:</b> shows how many entries and events are stored locally.',
     ],
   },
